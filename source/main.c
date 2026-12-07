@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // KaiHEN Updater: updates kaiHEN, and replaces the running HEN without restarting
-// the console. It stays open meanwhile, with the HOME Button blocked.
+// the console. It stays open meanwhile, with the HOME Button blocked. When it
+// is closed all the same, it finishes an installation, and withdraws a reload
+// that has changed nothing yet.
 #include <stdio.h>
 #include <string.h>
 #include <switch.h>
@@ -21,7 +23,8 @@ typedef struct {
     char title[64];
     char text[640];
     float fraction;
-    bool locked;      ///< Block the HOME Button.
+    bool locked;      ///< Block the HOME Button, and stay open.
+    bool lock_done;   ///< The screen has done that.
     u64 reload_start; ///< The tick when the reload began, or zero.
     bool finished;
     int offer;        ///< Finished, and the user may start this job. Or zero.
@@ -31,6 +34,8 @@ typedef struct {
 
 static Mutex g_lock;
 static WorkerState g_worker;
+/// The console wants to close the program. Under g_lock.
+static bool g_closing;
 /// The first ones are the menu's buttons.
 static enum { Job_Check, Job_FindZip, Job_Reload, Job_Install, Job_InstallZip } g_job;
 static UpdateInfo g_info;
@@ -45,10 +50,23 @@ static void showProgress(const char* title, const char* text, float fraction) {
     mutexUnlock(&g_lock);
 }
 
-static void lockHome(void) {
+static bool closing(void) {
     mutexLock(&g_lock);
-    g_worker.locked = true;
+    const bool result = g_closing;
     mutexUnlock(&g_lock);
+    return result;
+}
+
+/// Returns once the program stays open. It never does when the program is
+/// already closing: nothing must begin then.
+static void lockHome(void) {
+    for (bool done = false; !done;) {
+        mutexLock(&g_lock);
+        if (!g_closing) g_worker.locked = true;
+        done = g_worker.lock_done;
+        mutexUnlock(&g_lock);
+        if (!done) svcSleepThread(5000000);
+    }
 }
 
 static void finish(bool good, bool exit_home, const char* title, const char* text) {
@@ -87,7 +105,20 @@ static bool followOldHen(const char* prefix) {
     char text[640];
     const u64 deadline = armGetSystemTick() + armNsToTicks(BEGIN_SECONDS * 1000000000ull);
     HenReloadStatus status = {0};
+    bool withdrawn = false;
     while (R_SUCCEEDED(henGetReloadStatus(&g_hen, &status))) {
+        if (status.phase == HenReloadPhase_None ||
+            (status.phase == HenReloadPhase_Failed && status.result == KERNELRESULT(Cancelled))) {
+            snprintf(text, sizeof(text), "%sThe old kaiHEN is still running.", prefix);
+            finish(false, false, "The reload was cancelled", text);
+            return false;
+        }
+        // When it is too late for that, kaiHEN finishes without this program.
+        if (!withdrawn && closing()) {
+            withdrawn = true;
+            henCancelReload(&g_hen);
+            continue;
+        }
         const bool busy = status.phase == HenReloadPhase_Waiting &&
             armGetSystemTick() > deadline && R_SUCCEEDED(henCancelReload(&g_hen));
         if (busy || status.phase == HenReloadPhase_Failed) {
@@ -116,6 +147,11 @@ static void reload(const char* prefix) {
         return;
     }
     lockHome();
+    if (closing()) {
+        snprintf(text, sizeof(text), "%skaiHEN was not reloaded.", prefix);
+        finish(false, false, "The reload was cancelled", text);
+        return;
+    }
     showProgress("Reloading kaiHEN", "Preparing", 0);
     Service next = {0};
     Result rc = henReloadFromApplication(&g_hen, &next);
@@ -170,13 +206,16 @@ static void reload(const char* prefix) {
     char failed[48] = "";
     if (status.plugins_failed)
         snprintf(failed, sizeof(failed), ", %u failed", status.plugins_failed);
-    char ro_kept[80] = "";
+    char problem[96] = "";
     if (status.stage == HenReloadStage_ReplaceRo)
-        snprintf(ro_kept, sizeof(ro_kept), "\nRO was not reloaded (0x%x): restart the console.",
+        snprintf(problem, sizeof(problem), "\nRO was not reloaded (0x%x): restart the console.",
+                 status.result);
+    else if (R_FAILED(status.result))
+        snprintf(problem, sizeof(problem), "\nOne step failed (0x%x): see /kaihen/hen-reload.txt.",
                  status.result);
     snprintf(text, sizeof(text), "%sPlugins: %u started%s.%s%s", prefix, status.plugins_started,
-             failed, mods_lost ? "\nMods are off until the console restarts." : "", ro_kept);
-    finish(!ro_kept[0], true, "kaiHEN reload complete", text);
+             failed, mods_lost ? "\nMods are off until the console restarts." : "", problem);
+    finish(!problem[0], true, "kaiHEN reload complete", text);
 }
 
 static void offer(int job, const char* title, const char* text) {
@@ -276,12 +315,29 @@ static bool startWorker(Thread* thread, int job) {
     return false;
 }
 
+/// Blocks the HOME Button, and makes the console wait when it closes the
+/// program in another way.
 static void blockHome(bool block) {
     static bool blocked;
     if (block == blocked) return;
     blocked = block;
-    if (block) appletBeginBlockingHomeButtonShortAndLongPressed(0);
-    else appletEndBlockingHomeButtonShortAndLongPressed();
+    if (block) {
+        appletLockExit();
+        appletBeginBlockingHomeButtonShortAndLongPressed(0);
+    } else {
+        appletEndBlockingHomeButtonShortAndLongPressed();
+        appletUnlockExit();
+    }
+}
+
+/// The console wants to close the program. True while the worker thread does
+/// something that must end first.
+static bool mustStayOpen(bool busy) {
+    mutexLock(&g_lock);
+    g_closing = true;
+    const bool stay = busy && g_worker.locked;
+    mutexUnlock(&g_lock);
+    return stay;
 }
 
 static void runScreen(Framebuffer* framebuffer) {
@@ -295,8 +351,16 @@ static void runScreen(Framebuffer* framebuffer) {
     hidInitializeTouchScreen();
     Thread thread = {0};
     bool touched = false;
+    bool close = false;
 
-    while (appletMainLoop()) {
+    for (;;) {
+        if (!appletMainLoop()) close = true;
+        if (close && !mustStayOpen(view.screen == UiScreen_Busy)) {
+            // Not to hbmenu, and a worker thread that still runs ends with
+            // the process.
+            __nx_applet_exit_mode = 1;
+            break;
+        }
         padUpdate(&pad);
         const u64 down = padGetButtonsDown(&pad);
         HidTouchScreenState touch = {0};
@@ -363,7 +427,13 @@ static void runScreen(Framebuffer* framebuffer) {
             view.fraction = worker.fraction;
             view.locked = worker.locked;
             view.good = worker.good;
-            blockHome(worker.locked && !worker.finished);
+            // The lock that ends with the program's exit goes last.
+            if (!close || !worker.finished) blockHome(worker.locked && !worker.finished);
+            if (worker.locked && !worker.lock_done) {
+                mutexLock(&g_lock);
+                g_worker.lock_done = true;
+                mutexUnlock(&g_lock);
+            }
             if (worker.finished) {
                 appletSetAutoSleepDisabled(false);
                 view.button = worker.offer == Job_Install ? "Download and reload" :
