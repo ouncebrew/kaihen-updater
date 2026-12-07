@@ -6,7 +6,7 @@ Updates or reloads [kaiHEN](https://github.com/ouncebrew/kaihen) on Switch 2 wit
 
 ## Use
 
-Copy [`kaihen-updater.nro`](release/kaihen-updater.nro) to `/switch/` on the SD card and open it from hbmenu.
+Copy [`kaihen-updater.nro`](https://github.com/ouncebrew/kaihen-updater/releases/latest) to `/switch/` on the SD card and open it from hbmenu.
 
 - **Check for update:** downloads the latest kaiHEN and reloads into it.
 - **Install from release zip:** installs the newest `kaiHEN-VERSION.zip` on the root of the SD card, then deletes it.
