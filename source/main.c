@@ -39,6 +39,11 @@ static bool g_closing;
 /// The first ones are the menu's buttons.
 static enum { Job_Check, Job_FindZip, Job_Reload, Job_Install, Job_InstallZip } g_job;
 static UpdateInfo g_info;
+/// The zips that Job_FindZip found, and what the user chose.
+static const UpdateZip* g_zips;
+static unsigned g_zip_count;
+static unsigned g_zip;
+static bool g_delete_zip;
 static Service g_hen;
 static Result g_hen_result;
 
@@ -146,6 +151,11 @@ static void reload(const char* prefix) {
         finish(false, false, "The reload failed", text);
         return;
     }
+    if (!updateCanReload()) {
+        finish(false, false, "Restart needed", "The kaiHEN on the SD card has no hot reload. "
+               "Restart the console to use it.");
+        return;
+    }
     lockHome();
     if (closing()) {
         snprintf(text, sizeof(text), "%skaiHEN was not reloaded.", prefix);
@@ -228,34 +238,31 @@ static void offer(int job, const char* title, const char* text) {
 static void reloadInstalled(void) {
     char text[256];
     snprintf(text, sizeof(text), "kaiHEN %s was installed.\n%s", g_info.version,
-             g_info.zip_kept ? "The zip could not be deleted.\n" : "");
+             g_info.zip_left ? "The zip could not be deleted.\n" : "");
     reload(text);
 }
 
-/// Installs the newest release zip on the SD card's root. It asks only before
-/// it replaces kaiHEN with an older one.
-static void installZip(void) {
-    if (g_job == Job_FindZip) {
-        showProgress("Looking for a release zip", "", -1);
-        if (updateFindZip(&g_info) == UpdateResult_NoZip) {
-            finish(false, false, "No release zip found",
-                   "The zip needs to be on the root of the SD card, not in a folder.\n"
-                   "Its name must be like kaiHEN-20261201.zip.");
-            return;
-        }
-        if (g_info.older) {
-            char text[256];
-            snprintf(text, sizeof(text), "The newest zip on the SD card is kaiHEN %s.\n"
-                     "It is older than the installed version. Install it anyway?",
-                     g_info.version);
-            offer(Job_InstallZip, "Older version", text);
-            return;
-        }
-    }
-    if (updateInstallZip(showProgress, lockHome, &g_info) == UpdateResult_Installed)
-        reloadInstalled();
+static void findZips(void) {
+    g_zips = updateFindZips(showProgress, &g_zip_count);
+    if (g_zip_count)
+        offer(Job_InstallZip, "", "");
     else
+        finish(false, false, "No kaiHEN zip found",
+               "Put a zip with kaiHEN's files on the root of the SD card, not in a folder.");
+}
+
+static void installZip(void) {
+    if (updateInstallZip(&g_zips[g_zip], g_delete_zip, showProgress, lockHome, &g_info) !=
+        UpdateResult_Installed) {
         finish(false, false, "The installation failed", g_info.error);
+    } else if (g_info.no_reload) {
+        char text[256];
+        snprintf(text, sizeof(text), "kaiHEN %s was installed.\n%sRestart the console to use it.",
+                 g_info.version, g_info.zip_left ? "The zip could not be deleted.\n" : "");
+        finish(true, false, "Restart needed", text);
+    } else {
+        reloadInstalled();
+    }
 }
 
 static void workerMain(void* argument) {
@@ -264,7 +271,11 @@ static void workerMain(void* argument) {
         reload("");
         return;
     }
-    if (g_job == Job_FindZip || g_job == Job_InstallZip) {
+    if (g_job == Job_FindZip) {
+        findZips();
+        return;
+    }
+    if (g_job == Job_InstallZip) {
         installZip();
         return;
     }
@@ -281,7 +292,6 @@ static void workerMain(void* argument) {
     socketExit();
     switch (result) {
     case UpdateResult_Failed:
-    case UpdateResult_NoZip:
         finish(false, false, "The update failed", g_info.error);
         break;
     case UpdateResult_Current:
@@ -340,6 +350,44 @@ static bool mustStayOpen(bool busy) {
     return stay;
 }
 
+/// Shows the zips, with the one at index selected.
+static void showZips(UiView* view, unsigned index) {
+    static UiRow rows[64];
+    const unsigned limit = sizeof(rows) / sizeof(rows[0]);
+    view->row_count = g_zip_count < limit ? g_zip_count : limit;
+    for (unsigned i = 0; i < view->row_count; i++) {
+        const UpdateZip* zip = &g_zips[i];
+        snprintf(rows[i].title, sizeof(rows[i].title), "kaiHEN %s", zip->version);
+        snprintf(rows[i].mark, sizeof(rows[i].mark), "%s%s%s", zip->latest ? "Latest" : "",
+                 zip->latest && zip->installed ? ", " : "", zip->installed ? "Installed" : "");
+        snprintf(rows[i].note, sizeof(rows[i].note), "%s%.1f MB",
+                 zip->no_reload ? "Needs a restart    " : "", zip->megabytes);
+        snprintf(rows[i].text, sizeof(rows[i].text), "%s", zip->name);
+    }
+    view->rows = rows;
+    view->title = "Choose a version to install";
+    view->selected = index;
+    view->screen = UiScreen_List;
+}
+
+/// Asks what to do with the zip. Nothing is installed before the answer.
+static void askAboutZip(UiView* view) {
+    static char title[96], text[512];
+    g_zip = view->selected;
+    const UpdateZip* zip = &g_zips[g_zip];
+    snprintf(title, sizeof(title), "Install kaiHEN %s", zip->version);
+    snprintf(text, sizeof(text), "%s%s\nKeep the zip after installing, or delete it?",
+             zip->older ? "This is older than the installed version.\n" : "",
+             zip->no_reload ? "It cannot be reloaded into: the console must be restarted."
+                            : "Any running plugin process will be restarted.");
+    view->title = title;
+    view->text = text;
+    view->button = "Keep zip and install";
+    view->other = "Delete zip and install";
+    view->selected = 0;
+    view->screen = UiScreen_Offer;
+}
+
 static void runScreen(Framebuffer* framebuffer) {
     static char installed[64];
     static WorkerState worker;
@@ -380,11 +428,29 @@ static void runScreen(Framebuffer* framebuffer) {
                 appletSetAutoSleepDisabled(true);
                 view.screen = UiScreen_Busy;
             }
+        } else if (view.screen == UiScreen_List) {
+            if ((down & HidNpadButton_AnyUp) && view.selected) view.selected--;
+            if ((down & HidNpadButton_AnyDown) && view.selected + 1 < view.row_count)
+                view.selected++;
+            if (tapped >= 0) view.selected = (unsigned)tapped;
+            if (view.selected < view.first_row) view.first_row = view.selected;
+            if (view.selected >= view.first_row + UI_LIST_ROWS)
+                view.first_row = view.selected - UI_LIST_ROWS + 1;
+            if (down & HidNpadButton_B) {
+                view.selected = Job_FindZip;
+                view.screen = UiScreen_Menu;
+            } else if (pressed) {
+                askAboutZip(&view);
+            }
         } else if (view.screen == UiScreen_Offer) {
+            const bool zip = worker.offer == Job_InstallZip;
             if (down & HidNpadButton_AnyLeft) view.selected = 0;
             if (down & HidNpadButton_AnyRight) view.selected = 1;
             if (tapped >= 0) view.selected = (unsigned)tapped;
-            if ((down & HidNpadButton_B) || (pressed && view.selected)) {
+            g_delete_zip = view.selected == 1;
+            if (zip && (down & HidNpadButton_B)) {
+                showZips(&view, g_zip);
+            } else if ((down & HidNpadButton_B) || (pressed && !zip && view.selected)) {
                 view.selected = 0;
                 view.screen = UiScreen_Menu;
             } else if (pressed && startWorker(&thread, worker.offer)) {
@@ -436,10 +502,15 @@ static void runScreen(Framebuffer* framebuffer) {
             }
             if (worker.finished) {
                 appletSetAutoSleepDisabled(false);
-                view.button = worker.offer == Job_Install ? "Download and reload" :
-                    worker.offer ? "Install and reload" : worker.exit_home ? "Close" : "OK";
+                view.button = worker.offer ? "Download and reload" :
+                    worker.exit_home ? "Close" : "OK";
+                view.other = "Not now";
                 view.selected = 0;
                 view.screen = worker.offer ? UiScreen_Offer : UiScreen_Result;
+                if (worker.offer == Job_InstallZip) {
+                    view.first_row = 0;
+                    showZips(&view, 0);
+                }
             }
         }
 

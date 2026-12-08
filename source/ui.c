@@ -28,6 +28,8 @@ static const Rect MenuButtons[UI_MENU_BUTTONS] = {
     {190, 136, 900, 112}, {190, 272, 900, 112}, {190, 408, 900, 112}};
 static const Rect Panel = {190, 170, 900, 340};
 static const Rect OfferButtons[] = {{190, 540, 435, 72}, {655, 540, 435, 72}};
+static const Rect FirstRow = {190, 164, 900, 84};
+#define ROW_STEP 94
 static const Rect CloseButton = {490, 540, 300, 72};
 
 static stbtt_fontinfo g_text_font, g_symbol_font;
@@ -204,6 +206,49 @@ static void drawButton(Rect r, bool selected, int size, const char* title) {
     drawCentered(r.x + r.width / 2, r.y + r.height / 2 + size * 3 / 10, size, UI_TEXT, title);
 }
 
+/// Draws one line, cut off with dots where it gets too wide.
+static void drawShortened(float x, int y, int width, int size, uint32_t color, const char* text) {
+    char line[256 + 3];
+    size_t length = strlen(text);
+    if (length > 255) length = 255;
+    memcpy(line, text, length);
+    line[length] = '\0';
+    while (length && textWidth(line, size) > (float)width) {
+        // Not inside a character.
+        do length--;
+        while (length && ((unsigned char)text[length] & 0xc0) == 0x80);
+        strcpy(line + length, "...");
+    }
+    drawText(x, y, size, color, line);
+}
+
+static Rect rowRect(unsigned place) {
+    Rect r = FirstRow;
+    r.y += (int)place * ROW_STEP;
+    return r;
+}
+
+static void drawList(const UiView* view) {
+    drawCentered(UI_WIDTH / 2, 144, 28, UI_TEXT, view->title);
+    for (unsigned i = 0; i < UI_LIST_ROWS && view->first_row + i < view->row_count; i++) {
+        const UiRow* row = &view->rows[view->first_row + i];
+        const Rect r = rowRect(i);
+        drawCard(r, view->first_row + i == view->selected);
+        drawText((float)r.x + 28, r.y + 37, 29, UI_TEXT, row->title);
+        drawText((float)r.x + 48 + textWidth(row->title, 29), r.y + 37, 24, UI_GREEN, row->mark);
+        drawText((float)(r.x + r.width - 28) - textWidth(row->note, 22), r.y + 37, 22, UI_SOFT,
+                 row->note);
+        drawShortened((float)r.x + 28, r.y + 68, r.width - 56, 21, UI_SOFT, row->text);
+    }
+    if (view->row_count <= UI_LIST_ROWS) return;
+    const int height = (UI_LIST_ROWS - 1) * ROW_STEP + FirstRow.height;
+    Rect bar = {FirstRow.x + FirstRow.width + 20, FirstRow.y, 8, height};
+    fillRect(bar, 4, UI_LINE, 255);
+    bar.y += height * (int)view->first_row / (int)view->row_count;
+    bar.height = height * UI_LIST_ROWS / (int)view->row_count;
+    fillRect(bar, 4, UI_SOFT, 255);
+}
+
 static void drawProgress(const UiView* view) {
     const Rect track = {Panel.x + 60, Panel.y + 252, Panel.width - 120, 14};
     fillRect(track, 7, UI_LINE, 255);
@@ -251,12 +296,16 @@ void uiDraw(uint32_t* pixels, size_t stride, const UiView* view) {
         drawProgress(view);
         hint = view->locked ? "Please wait. Do not turn off the console." : "Please wait.";
         break;
+    case UiScreen_List:
+        drawList(view);
+        hint = "\xee\x83\xa0 Select    \xee\x83\xa1 Back";
+        break;
     case UiScreen_Offer:
         drawCard(Panel, false);
         drawCentered(center, Panel.y + 80, 38, UI_TEXT, view->title);
         drawLines(center, Panel.y + 150, Panel.width - 100, 25, UI_SOFT, view->text);
         drawButton(OfferButtons[0], view->selected == 0, 30, view->button);
-        drawButton(OfferButtons[1], view->selected == 1, 30, "Not now");
+        drawButton(OfferButtons[1], view->selected == 1, 30, view->other);
         hint = "\xee\x83\xa0 Select    \xee\x83\xa1 Back";
         break;
     case UiScreen_Result:
@@ -282,5 +331,8 @@ int uiButtonAt(const UiView* view, int x, int y) {
         for (int i = 0; i < (menu ? UI_MENU_BUTTONS : 2); i++)
             if (contains(buttons[i], x, y)) return i;
     }
+    for (unsigned i = 0; view->screen == UiScreen_List && i < UI_LIST_ROWS &&
+         view->first_row + i < view->row_count; i++)
+        if (contains(rowRect(i), x, y)) return (int)(view->first_row + i);
     return view->screen == UiScreen_Result && contains(CloseButton, x, y) ? 0 : -1;
 }

@@ -31,10 +31,15 @@ expect() {
     result=$(./test update http://127.0.0.1:18099 | tail -1)
     check "$@"
 }
-# The same with a zip on the SD card's root.
-expect_zip() {
-    result=$(./test zip | tail -1)
+# The same for the zips on the SD card's root.
+expect_list() {
+    result=$(./test list | tail -1)
     check "$@"
+}
+# expect_zip NAME ZIP keep|delete TEXT
+expect_zip() {
+    result=$(./test zip "$2" "$3" | tail -1)
+    check "$1" "$4"
 }
 check() {
     case "$result" in
@@ -64,24 +69,61 @@ rm -rf sd/*
 mkdir -p sd/kaihen/bin/hen sd/kaihen/plugins sd/switch
 reset
 cp release/kaiHEN-20991231.zip sd/switch
-echo other > sd/kaiHEN-notes.zip
-expect_zip "finds no zip outside the root" 'result 4 '
-unchanged
+echo other > sd/kaiHEN-20991230.zip
+(cd sd && python3 -m zipfile -c kaiHEN-notes.zip hbmenu.nro)
+expect_list "finds no zip outside the root or without kaiHEN" 'count 0'
 python3 "$here/tests/test_server.py" make-release "$official" 20991231.2 sd > /dev/null
 python3 "$here/tests/test_server.py" make-release "$official" 20991231.10 sd > /dev/null
-mv sd/kaiHEN-20991231.10.zip "sd/kaihen-20991231.10 (1).zip"
-cp release/kaiHEN-20991231.zip sd
-expect_zip "installs the newest zip" 'result 3 version 20991231.10 older 0 locked 1 error ""'
-cmp check/bootstrap.bin sd/kaihen/bin/bootstrap.bin
-cmp check/sdcard/kaihen/bin/hen/main sd/kaihen/bin/hen/main
-[ "$(cd sd && ls -d *.zip | sort | xargs echo)" = \
-    "kaiHEN-20991231.2.zip kaiHEN-20991231.zip kaiHEN-notes.zip" ]
+mv sd/kaiHEN-20991231.10.zip "sd/any name.ZIP"
+python3 - "$official" <<'EOF'
+import sys, zipfile
+# The kaihen folder in other places, and a zip of another kaiHEN.
+with zipfile.ZipFile("release/kaiHEN-20991231.zip") as a, \
+        zipfile.ZipFile("sd/bare.zip", "w") as bare, zipfile.ZipFile("sd/deep.zip", "w") as deep:
+    for e in a.infolist():
+        d = a.read(e)
+        deep.writestr("a/b/" + e.filename, d)
+        if e.filename.startswith("sdcard/"): bare.writestr(e.filename[7:], d)
+        if e.filename == "bootstrap.bin":
+            bare.writestr("kaihen/bin/bootstrap.bin", d)
+            bare.writestr(e.filename, d)
+with zipfile.ZipFile(sys.argv[1]) as a, zipfile.ZipFile("sd/old.zip", "w") as old:
+    for e in a.infolist():
+        d = a.read(e)
+        if e.filename.endswith("system.json"):
+            d = b'{"version": "20261130"}'
+        old.writestr(e, d)
+EOF
+result=$(./test list | grep '^\[' | sort | xargs -d '\n' echo)
+check "lists every kaiHEN zip by its contents" "[any name.ZIP] 20991231.10 latest [bare.zip] 20991231 [deep.zip] 20991231 [kaiHEN-20991231.2.zip] 20991231.2 [old.zip] 20261130 older restart"
+result=$(./test list | grep '^\[' | head -1)
+check "puts the latest first" 'any name.ZIP'
+for name in bare deep; do
+    expect_zip "installs $name.zip and keeps it" $name.zip keep 'result 3 version 20991231 locked 1 error ""'
+    [ -e sd/$name.zip ]
+    cmp check/bootstrap.bin sd/kaihen/bin/bootstrap.bin
+    ./test reload | grep -q yes
+    diff -r check/sdcard/kaihen sd/kaihen | grep -v '^Only in sd' && { echo "FAILED: files differ"; exit 1; }
+    reset
+done
+expect_zip "installs one that needs a restart" old.zip keep 'result 3 version 20261130 locked 1 error ""'
+./test reload | grep -q no
+before=$(ls sd/*.zip sd/*.ZIP | sort -u | wc -l)
+expect_zip "installs the chosen zip and deletes it" kaiHEN-20991231.2.zip delete 'result 3 version 20991231.2 '
+[ ! -e sd/kaiHEN-20991231.2.zip ]
+[ "$(ls sd/*.zip sd/*.ZIP | sort -u | wc -l)" = $((before - 1)) ]
+[ "$(cat sd/hbmenu.nro sd/switch/ounceshell.nro | sort -u)" = mine ]
 echo "ok: deletes only that zip"
-expect_zip "reports an older zip" 'result 3 version 20991231.2 older 1'
 reset
-head -c 100000 release/kaiHEN-20991231.zip > sd/kaiHEN-20991231.3.zip
-expect_zip "refuses a damaged zip" 'could not be unpacked'
-[ -e sd/kaiHEN-20991231.3.zip ]
+python3 - <<'EOF'
+import zipfile
+path = "sd/deep.zip"
+at = zipfile.ZipFile(path).getinfo("a/b/sdcard/kaihen/bin/hen/main").header_offset + 5000
+with open(path, "r+b") as f:
+    f.seek(at); byte = f.read(1); f.seek(at); f.write(bytes([byte[0] ^ 255]))
+EOF
+expect_zip "refuses a damaged zip and keeps it" deep.zip delete 'could not be unpacked'
+[ -e sd/deep.zip ]
 unchanged
 
 rm -rf sd/*

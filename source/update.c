@@ -38,6 +38,12 @@
 
 #define MAX_FILES 512
 #define MAX_NAME 256
+/// A folder inside a zip, and a file in it.
+#define MAX_ENTRY_NAME (2 * MAX_NAME)
+#define MAX_SYSTEM_FILE 0x10000
+#define MAX_ZIPS 64
+/// A zip with more files is something else, such as a copy of an SD card.
+#define MAX_ZIP_ENTRIES 4096
 #define MAX_PATH_LENGTH 600
 #define MAX_JSON (4u << 20)
 #define MAX_ZIP (512ull << 20)
@@ -104,18 +110,18 @@ static void removeTree(const char* path) {
 static char* readText(const char* path) {
     FILE* file = fopen(path, "rb");
     if (!file) return NULL;
-    char* text = calloc(1, 0x10000);
-    if (text) text[fread(text, 1, 0xffff, file)] = '\0';
+    char* text = calloc(1, MAX_SYSTEM_FILE);
+    if (text) text[fread(text, 1, MAX_SYSTEM_FILE - 1, file)] = '\0';
     fclose(file);
     return text;
 }
 
-static bool readSystemFile(const char* path, char* version, size_t size, int* hen_reload) {
-    char* text = readText(path);
-    json_object* root = text ? json_tokener_parse(text) : NULL;
-    free(text);
+/// Reads the text of a system.json.
+static bool parseSystem(const char* text, char* version, size_t size, int* hen_reload) {
+    json_object* root = json_tokener_parse(text);
     json_object* value = NULL;
-    const bool found = json_object_object_get_ex(root, "version", &value);
+    const bool found = json_object_object_get_ex(root, "version", &value) &&
+        json_object_is_type(value, json_type_string);
     if (found) snprintf(version, size, "%s", json_object_get_string(value));
     *hen_reload = json_object_object_get_ex(root, "hen_reload", &value)
         ? json_object_get_int(value) : 0;
@@ -123,10 +129,24 @@ static bool readSystemFile(const char* path, char* version, size_t size, int* he
     return found;
 }
 
+static bool readSystemFile(const char* path, char* version, size_t size, int* hen_reload) {
+    char* text = readText(path);
+    const bool found = text && parseSystem(text, version, size, hen_reload);
+    free(text);
+    return found;
+}
+
 void updateInstalledVersion(char* version, size_t size) {
     int hen_reload = 0;
     if (!readSystemFile(SD_ROOT "/" SYSTEM_FILE, version, size, &hen_reload))
         snprintf(version, size, "unknown");
+}
+
+bool updateCanReload(void) {
+    char version[64];
+    int hen_reload = 0;
+    return !readSystemFile(SD_ROOT "/" SYSTEM_FILE, version, sizeof(version), &hen_reload) ||
+        hen_reload == HEN_RELOAD_VERSION;
 }
 
 //-----------------------------------------------------------------------------
@@ -296,27 +316,47 @@ static bool unpackFile(unzFile zip, const char* path, char* buffer) {
     return unzCloseCurrentFile(zip) == UNZ_OK && !size;
 }
 
-/// Unpacks kaiHEN itself into NEW_FOLDER: the zip's sdcard/kaihen/ folder and
-/// bootstrap.bin. hbmenu and OunceShell, which a release also has, stay as the
-/// user has them.
-static bool unpackZip(const char* zip_path, FileList* files, UpdateProgress progress) {
-    static const char Prefix[] = "sdcard/";
-    static const char Folder[] = "sdcard/kaihen/";
+static bool hasFile(const FileList* files, const char* name) {
+    for (unsigned i = 0; i < files->count; i++)
+        if (!strcmp(files->names[i], name)) return true;
+    return false;
+}
+
+/// Whether the entry is the bootstrap.bin beside the folder, as in a release,
+/// or in it.
+static bool isBootstrap(const char* name, const char* folder) {
+    size_t inside = strlen(folder);
+    size_t beside = inside ? inside - 1 : 0;
+    while (beside && folder[beside - 1] != '/') beside--;
+    return (!strncmp(name, folder, inside) && !strcmp(name + inside, "bootstrap.bin")) ||
+        (!strncmp(name, folder, beside) && !strcmp(name + beside, "bootstrap.bin"));
+}
+
+/// Unpacks kaiHEN itself into NEW_FOLDER: the kaihen/ folder in the zip's given
+/// folder, and bootstrap.bin. hbmenu and OunceShell, which a release also has,
+/// stay as the user has them.
+static bool unpackZip(const char* zip_path, const char* folder, FileList* files,
+                      UpdateProgress progress) {
+    static const char Kaihen[] = "kaihen/";
+    const size_t prefix = strlen(folder);
     unzFile zip = unzOpen64(zip_path);
     char* buffer = malloc(COPY_SIZE);
     unz_global_info64 global;
     bool ok = zip && buffer && unzGetGlobalInfo64(zip, &global) == UNZ_OK;
     for (uint64_t i = 0; ok && i < global.number_entry; i++) {
-        char name[sizeof(Prefix) + MAX_NAME] = "";
+        char name[MAX_ENTRY_NAME] = "";
         unz_file_info64 info;
         ok = (i ? unzGoToNextFile(zip) : unzGoToFirstFile(zip)) == UNZ_OK &&
-            unzGetCurrentFileInfo64(zip, &info, name, sizeof(name), NULL, 0, NULL, 0) == UNZ_OK;
-        const bool bootstrap = !strcmp(name, "bootstrap.bin");
-        if (!ok || (!bootstrap && strncmp(name, Folder, strlen(Folder)))) continue;
-        const char* relative = bootstrap ? BOOTSTRAP_FILE : name + strlen(Prefix);
-        if (name[strlen(name) - 1] == '/') continue;
-        ok = info.size_filename < strlen(Prefix) + MAX_NAME && files->count < MAX_FILES &&
-            safeName(relative);
+            unzGetCurrentFileInfo64(zip, &info, name, sizeof(name) - 1, NULL, 0, NULL, 0) == UNZ_OK;
+        const bool bootstrap = isBootstrap(name, folder);
+        if (!ok || (!bootstrap && (strncmp(name, folder, prefix) ||
+                                   strncmp(name + prefix, Kaihen, strlen(Kaihen))))) continue;
+        const char* relative = bootstrap ? BOOTSTRAP_FILE : name + prefix;
+        // A zip can have bootstrap.bin in both places.
+        if (name[strlen(name) - 1] == '/' ||
+            (!strcmp(relative, BOOTSTRAP_FILE) && hasFile(files, relative))) continue;
+        ok = info.size_filename < sizeof(name) - 1 && strlen(relative) < MAX_NAME &&
+            files->count < MAX_FILES && safeName(relative);
         if (!ok) break;
         char path[MAX_PATH_LENGTH];
         snprintf(path, sizeof(path), "%s/%s", NEW_FOLDER, relative);
@@ -327,12 +367,6 @@ static bool unpackZip(const char* zip_path, FileList* files, UpdateProgress prog
     free(buffer);
     if (zip) unzClose(zip);
     return ok;
-}
-
-static bool hasFile(const FileList* files, const char* name) {
-    for (unsigned i = 0; i < files->count; i++)
-        if (!strcmp(files->names[i], name)) return true;
-    return false;
 }
 
 static void filePaths(const FileList* files, unsigned index, char* source, char* target,
@@ -367,11 +401,11 @@ static bool installFiles(const FileList* files, UpdateProgress progress) {
     return ok;
 }
 
-static bool unpackAndInstall(const char* zip_path, UpdateProgress progress,
+static bool unpackAndInstall(const char* zip_path, const char* folder, UpdateProgress progress,
                              void (*before_install)(void), UpdateInfo* info) {
     static FileList files;
     files.count = 0;
-    if (!unpackZip(zip_path, &files, progress)) {
+    if (!unpackZip(zip_path, folder, &files, progress)) {
         snprintf(info->error, sizeof(info->error), "The release could not be unpacked. "
                  "The zip is damaged, or the SD card is full.");
         return false;
@@ -384,7 +418,7 @@ static bool unpackAndInstall(const char* zip_path, UpdateProgress progress,
         snprintf(info->error, sizeof(info->error), "The zip is not a kaiHEN release.");
         return false;
     }
-    if (hen_reload != HEN_RELOAD_VERSION) {
+    if (hen_reload != HEN_RELOAD_VERSION && !info->no_reload) {
         snprintf(info->error, sizeof(info->error),
                  "kaiHEN %s cannot be reloaded without a restart, so it was not installed.",
                  info->version);
@@ -405,29 +439,8 @@ static bool unpackAndInstall(const char* zip_path, UpdateProgress progress,
     return true;
 }
 
-/// Reads the version in the name of a release zip. A browser may have added to
-/// it, as in "kaiHEN-20261201.1 (1).zip".
-static bool zipVersion(const char* name, char* version, size_t size) {
-    static const char Start[] = "kaiHEN-";
-    const size_t length = strlen(name);
-    if (length < 4 || strcasecmp(name + length - 4, ".zip") ||
-        strncasecmp(name, Start, strlen(Start))) return false;
-    name += strlen(Start);
-    size_t used = strspn(name, "0123456789");
-    if (name[used] == '.') {
-        const size_t number = strspn(name + used + 1, "0123456789");
-        if (number) used += 1 + number;
-    }
-    unsigned long date, number;
-    if (used >= size || !strchr(". (", name[used])) return false;
-    memcpy(version, name, used);
-    version[used] = '\0';
-    return parseVersion(version, &date, &number);
-}
-
-/// What updateCheck and updateFindZip found.
+/// What updateCheck found.
 static Release g_release;
-static char g_zip_path[MAX_PATH_LENGTH];
 
 UpdateResult updateCheck(const char* server, UpdateProgress progress, UpdateInfo* info) {
     memset(info, 0, sizeof(*info));
@@ -454,41 +467,115 @@ UpdateResult updateInstall(UpdateProgress progress, void (*before_install)(void)
                            UpdateInfo* info) {
     removeTree(WORK_FOLDER);
     const bool ok = downloadZip(&g_release, progress, info->error, sizeof(info->error)) &&
-        unpackAndInstall(ZIP_FILE, progress, before_install, info);
+        unpackAndInstall(ZIP_FILE, "sdcard/", progress, before_install, info);
     progress("Cleaning up", "", -1);
     removeTree(WORK_FOLDER);
     return ok ? UpdateResult_Installed : UpdateResult_Failed;
 }
 
-UpdateResult updateFindZip(UpdateInfo* info) {
-    memset(info, 0, sizeof(*info));
+//-----------------------------------------------------------------------------
+// Zips on the SD card
+//-----------------------------------------------------------------------------
+
+static UpdateZip g_zips[MAX_ZIPS];
+
+/// Reads the version from the zip's current file, its system.json.
+static bool readZipVersion(unzFile zip, UpdateZip* out) {
+    char* text = calloc(1, MAX_SYSTEM_FILE);
+    if (!text || unzOpenCurrentFile(zip) != UNZ_OK) {
+        free(text);
+        return false;
+    }
+    int used = 0, size = 0;
+    while (used < MAX_SYSTEM_FILE - 1 &&
+           (size = unzReadCurrentFile(zip, text + used, (unsigned)(MAX_SYSTEM_FILE - 1 - used))) > 0)
+        used += size;
+    const bool read = unzCloseCurrentFile(zip) == UNZ_OK && size >= 0;
+    int hen_reload = 0;
+    const bool found = read && parseSystem(text, out->version, sizeof(out->version), &hen_reload);
+    free(text);
+    out->no_reload = hen_reload != HEN_RELOAD_VERSION;
+    return found;
+}
+
+/// Looks for a folder with kaihen/system.json and HEN, wherever the zip has it.
+static bool inspectZip(const char* path, UpdateZip* out) {
+    unzFile zip = unzOpen64(path);
+    unz_global_info64 global;
+    bool found = false;
+    bool ok = zip && unzGetGlobalInfo64(zip, &global) == UNZ_OK &&
+        global.number_entry <= MAX_ZIP_ENTRIES;
+    for (uint64_t i = 0; ok && !found && i < global.number_entry; i++) {
+        char name[MAX_ENTRY_NAME] = "";
+        unz64_file_pos position;
+        ok = (i ? unzGoToNextFile(zip) : unzGoToFirstFile(zip)) == UNZ_OK &&
+            unzGetCurrentFileInfo64(zip, NULL, name, sizeof(name) - 1, NULL, 0, NULL, 0) == UNZ_OK;
+        const size_t length = strlen(name), end = strlen(SYSTEM_FILE);
+        if (!ok || length < end || strcmp(name + length - end, SYSTEM_FILE)) continue;
+        const size_t folder = length - end;
+        if (folder >= sizeof(out->folder) || (folder && name[folder - 1] != '/')) continue;
+        memcpy(out->folder, name, folder);
+        out->folder[folder] = '\0';
+        strcpy(name + folder, HEN_FILE);
+        ok = unzGetFilePos64(zip, &position) == UNZ_OK;
+        const bool hen = ok && unzLocateFile(zip, name, 1) == UNZ_OK;
+        ok = ok && unzGoToFilePos64(zip, &position) == UNZ_OK;
+        found = ok && hen && readZipVersion(zip, out);
+    }
+    if (zip) unzClose(zip);
+    return found;
+}
+
+const UpdateZip* updateFindZips(UpdateProgress progress, unsigned* count) {
+    static UpdateZip zip;
+    char installed[64];
+    unsigned long date, number;
+    updateInstalledVersion(installed, sizeof(installed));
+    *count = 0;
+    progress("Looking for kaiHEN zips", "", -1);
     DIR* folder = opendir(SD_ROOT "/");
     struct dirent* entry;
     while (folder && (entry = readdir(folder))) {
-        char version[sizeof(info->version)], path[MAX_PATH_LENGTH];
+        const size_t length = strlen(entry->d_name);
+        char path[MAX_PATH_LENGTH];
         struct stat file;
-        // macOS puts a "._" file beside each one it copies; its name does not match.
-        if (!zipVersion(entry->d_name, version, sizeof(version)) ||
-            (info->version[0] && !isNewer(version, info->version))) continue;
+        memset(&zip, 0, sizeof(zip));
+        // macOS puts a "._" file beside each one it copies.
+        if (length < 4 || length >= sizeof(zip.name) || entry->d_name[0] == '.' ||
+            strcasecmp(entry->d_name + length - 4, ".zip")) continue;
         snprintf(path, sizeof(path), "%s/%s", SD_ROOT, entry->d_name);
         if (stat(path, &file) || !S_ISREG(file.st_mode)) continue;
-        strcpy(info->version, version);
-        strcpy(g_zip_path, path);
+        progress("Looking for kaiHEN zips", entry->d_name, -1);
+        if (!inspectZip(path, &zip)) continue;
+        strcpy(zip.name, entry->d_name);
+        zip.megabytes = (double)file.st_size / 1e6;
+        zip.installed = !strcmp(zip.version, installed);
+        zip.older = parseVersion(zip.version, &date, &number) && isNewer(installed, zip.version);
+        unsigned at = *count;
+        while (at && isNewer(zip.version, g_zips[at - 1].version)) at--;
+        if (at == MAX_ZIPS) continue;
+        if (*count < MAX_ZIPS) (*count)++;
+        memmove(&g_zips[at + 1], &g_zips[at], (*count - at - 1) * sizeof(zip));
+        g_zips[at] = zip;
     }
     if (folder) closedir(folder);
-    if (!info->version[0]) return UpdateResult_NoZip;
-    char installed[64];
-    updateInstalledVersion(installed, sizeof(installed));
-    info->older = isNewer(installed, info->version);
-    return UpdateResult_Available;
+    for (unsigned i = 0; i < *count; i++)
+        g_zips[i].latest = parseVersion(g_zips[i].version, &date, &number) &&
+            !isNewer(g_zips[0].version, g_zips[i].version);
+    return g_zips;
 }
 
-UpdateResult updateInstallZip(UpdateProgress progress, void (*before_install)(void),
-                              UpdateInfo* info) {
+UpdateResult updateInstallZip(const UpdateZip* zip, bool delete_zip, UpdateProgress progress,
+                              void (*before_install)(void), UpdateInfo* info) {
+    memset(info, 0, sizeof(*info));
+    strcpy(info->version, zip->version);
+    info->no_reload = zip->no_reload;
+    char path[MAX_PATH_LENGTH];
+    snprintf(path, sizeof(path), "%s/%s", SD_ROOT, zip->name);
     removeTree(WORK_FOLDER);
-    const bool ok = unpackAndInstall(g_zip_path, progress, before_install, info);
+    const bool ok = unpackAndInstall(path, zip->folder, progress, before_install, info);
     progress("Cleaning up", "", -1);
     removeTree(WORK_FOLDER);
-    if (ok) info->zip_kept = unlink(g_zip_path) != 0;
+    if (ok && delete_zip) info->zip_left = unlink(path) != 0;
     return ok ? UpdateResult_Installed : UpdateResult_Failed;
 }

@@ -53,13 +53,31 @@ int main(int argc, char** argv) {
                g_before, info.error);
         return 0;
     }
-    if (argc == 2 && !strcmp(argv[1], "zip")) {
+    if (argc == 2 && !strcmp(argv[1], "list")) {
+        unsigned count = 0;
+        const UpdateZip* zips = updateFindZips(progress, &count);
+        for (unsigned i = 0; i < count; i++)
+            printf("[%s] %s%s%s%s%s\n", zips[i].name, zips[i].version,
+                   zips[i].latest ? " latest" : "", zips[i].installed ? " installed" : "",
+                   zips[i].older ? " older" : "", zips[i].no_reload ? " restart" : "");
+        printf("count %u\n", count);
+        return 0;
+    }
+    // zip NAME keep|delete
+    if (argc == 2 && !strcmp(argv[1], "reload")) {
+        puts(updateCanReload() ? "yes" : "no");
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "zip")) {
+        unsigned count = 0;
+        const UpdateZip* zips = updateFindZips(progress, &count);
+        while (count && strcmp(zips->name, argv[2])) zips++, count--;
+        if (!count) return 2;
         UpdateInfo info;
-        UpdateResult result = updateFindZip(&info);
-        if (result == UpdateResult_Available)
-            result = updateInstallZip(progress, beforeInstall, &info);
-        printf("result %d version %s older %d locked %u error \"%s\"\n", result, info.version,
-               info.older, g_before, info.error);
+        const UpdateResult result = updateInstallZip(zips, !strcmp(argv[3], "delete"), progress,
+                                                     beforeInstall, &info);
+        printf("result %d version %s locked %u error \"%s\"\n", result, info.version, g_before,
+               info.error);
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "screens")) {
@@ -69,13 +87,27 @@ int main(int argc, char** argv) {
         writeScreen("busy.ppm", (UiView){.screen = UiScreen_Busy, .title = "Downloading",
             .text = "kaiHEN 20261206: 12.4 of 21.0 MB", .fraction = 0.59f});
         writeScreen("offer.ppm", (UiView){.screen = UiScreen_Offer, .title = "Update found",
-            .button = "Download and reload",
+            .button = "Download and reload", .other = "Not now",
             .text = "kaiHEN 20261208 is available (21.7 MB).\nDownload it and reload into it?\n"
                     "Any running plugin process will be restarted."});
         writeScreen("nozip.ppm", (UiView){.screen = UiScreen_Result, .button = "OK",
-            .title = "No release zip found",
-            .text = "The zip needs to be on the root of the SD card, not in a folder.\n"
-                    "Its name must be like kaiHEN-20261201.zip."});
+            .title = "No kaiHEN zip found",
+            .text = "Put a zip with kaiHEN's files on the root of the SD card, not in a folder."});
+        static const UiRow rows[7] = {
+            {"kaiHEN 20261215", "Latest", "21.7 MB", "kaiHEN-20261215.zip"},
+            {"kaiHEN 20261214", "", "21.7 MB", "my backup.zip"},
+            {"kaiHEN 20261201.1", "Installed", "Needs a restart    21.0 MB",
+             "a zip with a very long name that a browser or a person gave it and that does not "
+             "fit on one line of the list (1).zip"},
+            {"kaiHEN 20261130", "", "Needs a restart    20.1 MB", "old.zip"},
+            {"kaiHEN 20261129", "", "Needs a restart    20.1 MB", "older.zip"}};
+        writeScreen("list.ppm", (UiView){.screen = UiScreen_List, .rows = rows, .row_count = 7,
+            .title = "Choose a version to install", .selected = 1});
+        writeScreen("keep.ppm", (UiView){.screen = UiScreen_Offer,
+            .title = "Install kaiHEN 20261130", .button = "Keep zip and install",
+            .other = "Delete zip and install",
+            .text = "This is older than the installed version.\nIt cannot be reloaded into: the "
+                    "console must be restarted.\nKeep the zip after installing, or delete it?"});
         writeScreen("done.ppm", (UiView){.screen = UiScreen_Result, .good = true,
             .title = "kaiHEN reload complete", .button = "Close",
             .text = "kaiHEN 20261206 was installed.\nPlugins: 4 started, 1 failed.\n"
