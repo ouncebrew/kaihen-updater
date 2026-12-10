@@ -153,22 +153,43 @@ bool updateCanReload(void) {
 // The latest release
 //-----------------------------------------------------------------------------
 
-/// Reads a version such as 20261201 or 20261201.1.
-static bool parseVersion(const char* text, unsigned long* date, unsigned long* number) {
-    char* end = NULL;
-    *number = 0;
-    *date = strtoul(text, &end, 10);
-    if (end - text != 8) return false;
-    if (*end == '.') *number = strtoul(end + 1, &end, 10);
-    return !*end;
+/// The parts of a version, the most significant first. Releases before 1.0.0
+/// had a date: 20261201.1 is {0, 20261201, 1, 0}, and 1.0.2 is {1, 1, 0, 2}.
+/// So every date is older than every version with three numbers.
+typedef struct {
+    unsigned long parts[4];
+} Version;
+
+static bool parseVersion(const char* text, Version* version) {
+    unsigned long numbers[3] = {0};
+    const size_t first = strspn(text, "0123456789");
+    unsigned count = 0;
+    for (const char* at = text;; at++) {
+        const size_t digits = strspn(at, "0123456789");
+        if (!digits || digits > 9 || count == 3) return false;
+        numbers[count++] = strtoul(at, NULL, 10);
+        at += digits;
+        if (!*at) break;
+        if (*at != '.') return false;
+    }
+    if (count == 3)
+        *version = (Version){{1, numbers[0], numbers[1], numbers[2]}};
+    else if (first == 8)
+        *version = (Version){{0, numbers[0], numbers[1], 0}};
+    else
+        return false;
+    return true;
 }
 
 static bool isNewer(const char* latest, const char* installed) {
-    unsigned long new_date, new_number, old_date, old_number;
-    if (!parseVersion(latest, &new_date, &new_number)) return false;
+    Version new_version, old_version;
+    if (!parseVersion(latest, &new_version)) return false;
     // A build without a release's version.
-    if (!parseVersion(installed, &old_date, &old_number)) return true;
-    return new_date != old_date ? new_date > old_date : new_number > old_number;
+    if (!parseVersion(installed, &old_version)) return true;
+    for (unsigned i = 0; i < 4; i++)
+        if (new_version.parts[i] != old_version.parts[i])
+            return new_version.parts[i] > old_version.parts[i];
+    return false;
 }
 
 typedef struct {
@@ -199,10 +220,10 @@ static const char* getString(json_object* object, const char* key) {
 static bool parseRelease(const char* text, Release* release) {
     json_object* root = json_tokener_parse(text);
     json_object* assets = NULL;
-    unsigned long date, number;
+    Version version;
     snprintf(release->tag, sizeof(release->tag), "%s", getString(root, "tag_name"));
     bool found = false;
-    if (parseVersion(release->tag, &date, &number) &&
+    if (parseVersion(release->tag, &version) &&
         json_object_object_get_ex(root, "assets", &assets) &&
         json_object_is_type(assets, json_type_array)) {
         char zip[96];
@@ -529,7 +550,7 @@ static bool inspectZip(const char* path, UpdateZip* out) {
 const UpdateZip* updateFindZips(UpdateProgress progress, unsigned* count) {
     static UpdateZip zip;
     char installed[64];
-    unsigned long date, number;
+    Version version;
     updateInstalledVersion(installed, sizeof(installed));
     *count = 0;
     progress("Looking for kaiHEN zips", "", -1);
@@ -550,7 +571,7 @@ const UpdateZip* updateFindZips(UpdateProgress progress, unsigned* count) {
         strcpy(zip.name, entry->d_name);
         zip.megabytes = (double)file.st_size / 1e6;
         zip.installed = !strcmp(zip.version, installed);
-        zip.older = parseVersion(zip.version, &date, &number) && isNewer(installed, zip.version);
+        zip.older = parseVersion(zip.version, &version) && isNewer(installed, zip.version);
         unsigned at = *count;
         while (at && isNewer(zip.version, g_zips[at - 1].version)) at--;
         if (at == MAX_ZIPS) continue;
@@ -560,7 +581,7 @@ const UpdateZip* updateFindZips(UpdateProgress progress, unsigned* count) {
     }
     if (folder) closedir(folder);
     for (unsigned i = 0; i < *count; i++)
-        g_zips[i].latest = parseVersion(g_zips[i].version, &date, &number) &&
+        g_zips[i].latest = parseVersion(g_zips[i].version, &version) &&
             !isNewer(g_zips[0].version, g_zips[i].version);
     return g_zips;
 }

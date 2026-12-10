@@ -13,14 +13,14 @@ gcc -std=gnu11 -g -O1 -Wall -Wextra -Wno-deprecated-declarations \
     tests/host_test.c source/ui.c source/update.c source/http.c -lminizip -ljson-c -lcrypto -lm
 cd "$work"
 mkdir -p release sd/kaihen/bin/hen sd/kaihen/plugins sd/switch
-python3 "$here/tests/test_server.py" make-release "$official" 20991231 release > /dev/null
+python3 "$here/tests/test_server.py" make-release "$official" 1.0.2 release > /dev/null
 python3 "$here/tests/test_server.py" serve release 18099 > /dev/null 2>&1 &
 server=$!
 trap 'kill $server; rm -rf "$work"' EXIT
 sleep 1
 
 reset() {
-    echo '{"version": "20261201.1"}' > sd/kaihen/system.json
+    echo '{"version": "1.0.0"}' > sd/kaihen/system.json
     echo old > sd/kaihen/bin/hen/main
     echo keep > sd/kaihen/plugins/mine.nso
     echo mine > sd/hbmenu.nro
@@ -50,35 +50,49 @@ check() {
 }
 unchanged() {
     [ "$(cat sd/kaihen/bin/hen/main)" = old ] || { echo "FAILED: HEN changed"; exit 1; }
-    grep -q 20261201.1 sd/kaihen/system.json
+    grep -q '"1.0.0"' sd/kaihen/system.json
 }
 
 reset
-expect "installs a newer release" 'result 3 version 20991231 locked 1 error ""'
+expect "installs a newer release" 'result 3 version 1.0.2 locked 1 error ""'
 mkdir check
-(cd check && unzip -q ../release/kaiHEN-20991231.zip)
+(cd check && unzip -q ../release/kaiHEN-1.0.2.zip)
 cmp check/bootstrap.bin sd/kaihen/bin/bootstrap.bin
 diff -r check/sdcard/kaihen sd/kaihen | grep -v '^Only in sd' && { echo "FAILED: files differ"; exit 1; }
 [ "$(cat sd/kaihen/plugins/mine.nso)" = keep ]
 [ "$(cd sd && find . -type f -not -path './kaihen/*' | sort | xargs echo)" = "./hbmenu.nro ./switch/ounceshell.nro" ]
 [ "$(cat sd/hbmenu.nro sd/switch/ounceshell.nro | sort -u)" = mine ]
 echo "ok: changes only kaiHEN's own files"
-expect "is up to date afterwards" 'result 1 version 20991231'
+expect "is up to date afterwards" 'result 1 version 1.0.2'
+
+# installed VERSION TEXT: what the update to 1.0.2 does with it.
+installed() {
+    reset
+    echo "{\"version\": \"$1\"}" > sd/kaihen/system.json
+    expect "$1 is installed" "$2"
+}
+installed 20261201 'result 3 version 1.0.2'
+installed 20261201.1 'result 3 version 1.0.2'
+installed 0.9.9 'result 3 version 1.0.2'
+installed dev 'result 3 version 1.0.2'
+installed 1.0.10 'result 1 version 1.0.2'
+installed 1.1.0 'result 1 version 1.0.2'
+installed 2.0.0 'result 1 version 1.0.2'
 
 rm -rf sd/*
 mkdir -p sd/kaihen/bin/hen sd/kaihen/plugins sd/switch
 reset
-cp release/kaiHEN-20991231.zip sd/switch
-echo other > sd/kaiHEN-20991230.zip
+cp release/kaiHEN-1.0.2.zip sd/switch
+echo other > sd/kaiHEN-1.0.1.zip
 (cd sd && python3 -m zipfile -c kaiHEN-notes.zip hbmenu.nro)
 expect_list "finds no zip outside the root or without kaiHEN" 'count 0'
-python3 "$here/tests/test_server.py" make-release "$official" 20991231.2 sd > /dev/null
-python3 "$here/tests/test_server.py" make-release "$official" 20991231.10 sd > /dev/null
-mv sd/kaiHEN-20991231.10.zip "sd/any name.ZIP"
+python3 "$here/tests/test_server.py" make-release "$official" 1.0.3 sd > /dev/null
+python3 "$here/tests/test_server.py" make-release "$official" 1.0.10 sd > /dev/null
+mv sd/kaiHEN-1.0.10.zip "sd/any name.ZIP"
 python3 - "$official" <<'EOF'
 import sys, zipfile
 # The kaihen folder in other places, and a zip of another kaiHEN.
-with zipfile.ZipFile("release/kaiHEN-20991231.zip") as a, \
+with zipfile.ZipFile("release/kaiHEN-1.0.2.zip") as a, \
         zipfile.ZipFile("sd/bare.zip", "w") as bare, zipfile.ZipFile("sd/deep.zip", "w") as deep:
     for e in a.infolist():
         d = a.read(e)
@@ -95,11 +109,11 @@ with zipfile.ZipFile(sys.argv[1]) as a, zipfile.ZipFile("sd/old.zip", "w") as ol
         old.writestr(e, d)
 EOF
 result=$(./test list | grep '^\[' | sort | xargs -d '\n' echo)
-check "lists every kaiHEN zip by its contents" "[any name.ZIP] 20991231.10 latest [bare.zip] 20991231 [deep.zip] 20991231 [kaiHEN-20991231.2.zip] 20991231.2 [old.zip] 20261130 older restart"
+check "lists every kaiHEN zip by its contents" "[any name.ZIP] 1.0.10 latest [bare.zip] 1.0.2 [deep.zip] 1.0.2 [kaiHEN-1.0.3.zip] 1.0.3 [old.zip] 20261130 older restart"
 result=$(./test list | grep '^\[' | head -1)
 check "puts the latest first" 'any name.ZIP'
 for name in bare deep; do
-    expect_zip "installs $name.zip and keeps it" $name.zip keep 'result 3 version 20991231 locked 1 error ""'
+    expect_zip "installs $name.zip and keeps it" $name.zip keep 'result 3 version 1.0.2 locked 1 error ""'
     [ -e sd/$name.zip ]
     cmp check/bootstrap.bin sd/kaihen/bin/bootstrap.bin
     ./test reload | grep -q yes
@@ -109,8 +123,8 @@ done
 expect_zip "installs one that needs a restart" old.zip keep 'result 3 version 20261130 locked 1 error ""'
 ./test reload | grep -q no
 before=$(ls sd/*.zip sd/*.ZIP | sort -u | wc -l)
-expect_zip "installs the chosen zip and deletes it" kaiHEN-20991231.2.zip delete 'result 3 version 20991231.2 '
-[ ! -e sd/kaiHEN-20991231.2.zip ]
+expect_zip "installs the chosen zip and deletes it" kaiHEN-1.0.3.zip delete 'result 3 version 1.0.3 '
+[ ! -e sd/kaiHEN-1.0.3.zip ]
 [ "$(ls sd/*.zip sd/*.ZIP | sort -u | wc -l)" = $((before - 1)) ]
 [ "$(cat sd/hbmenu.nro sd/switch/ounceshell.nro | sort -u)" = mine ]
 echo "ok: deletes only that zip"
@@ -141,21 +155,22 @@ rm -rf sd/*
 mkdir -p sd/kaihen/bin/hen sd/kaihen/plugins sd/switch
 reset
 rm release/*
-cp "$official" release/kaiHEN-20991231.zip
+cp "$official" release/kaiHEN-1.0.2.zip
 expect "refuses another release's version" 'not a kaiHEN release'
 unchanged
 python3 - "$official" <<'EOF'
 import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as a, zipfile.ZipFile("release/kaiHEN-20991231.zip", "w") as b:
+with zipfile.ZipFile(sys.argv[1]) as a, zipfile.ZipFile("release/kaiHEN-1.0.2.zip", "w") as b:
     for e in a.infolist():
         d = a.read(e)
-        b.writestr(e, d.replace(b'"20261201.1"', b'"20991231"', 1) if e.filename.endswith("system.json") else d)
+        if e.filename.endswith("system.json"): d = b'{"version": "1.0.2"}'
+        b.writestr(e, d)
 EOF
 expect "refuses a HEN without hot reload" 'cannot be reloaded without a restart'
 unchanged
 python3 - <<'EOF'
 import zipfile
-with zipfile.ZipFile("release/kaiHEN-20991231.zip", "w") as b:
+with zipfile.ZipFile("release/kaiHEN-1.0.2.zip", "w") as b:
     b.writestr("sdcard/kaihen/../../../../escaped", "x")
 EOF
 expect "refuses a path outside the SD card" 'could not be unpacked'

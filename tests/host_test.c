@@ -33,7 +33,7 @@ static void* readFont(const char* path) {
 
 static void writeScreen(const char* path, UiView view) {
     static uint32_t pixels[UI_WIDTH * UI_HEIGHT];
-    view.installed = "20261201.1";
+    view.installed = "1.0.0";
     view.seconds = 1.3;
     uiDraw(pixels, UI_WIDTH, &view);
     FILE* file = fopen(path, "wb");
@@ -85,18 +85,18 @@ int main(int argc, char** argv) {
         if (!uiInitialize(font, font)) return 1;
         writeScreen("menu.ppm", (UiView){.screen = UiScreen_Menu});
         writeScreen("busy.ppm", (UiView){.screen = UiScreen_Busy, .title = "Downloading",
-            .text = "kaiHEN 20261206: 12.4 of 21.0 MB", .fraction = 0.59f});
+            .text = "kaiHEN 1.0.1: 12.4 of 21.0 MB", .fraction = 0.59f});
         writeScreen("offer.ppm", (UiView){.screen = UiScreen_Offer, .title = "Update found",
             .button = "Download and reload", .other = "Not now",
-            .text = "kaiHEN 20261208 is available (21.7 MB).\nDownload it and reload into it?\n"
+            .text = "kaiHEN 1.0.1 is available (21.7 MB).\nDownload it and reload into it?\n"
                     "Any running plugin process will be restarted."});
         writeScreen("nozip.ppm", (UiView){.screen = UiScreen_Result, .button = "OK",
             .title = "No kaiHEN zip found",
             .text = "Put a zip with kaiHEN's files on the root of the SD card, not in a folder."});
         static const UiRow rows[7] = {
-            {"kaiHEN 20261215", "Latest", "21.7 MB", "kaiHEN-20261215.zip"},
-            {"kaiHEN 20261214", "", "21.7 MB", "my backup.zip"},
-            {"kaiHEN 20261201.1", "Installed", "Needs a restart    21.0 MB",
+            {"kaiHEN 1.0.2", "Latest", "21.7 MB", "kaiHEN-1.0.2.zip"},
+            {"kaiHEN 1.0.1", "", "21.7 MB", "my backup.zip"},
+            {"kaiHEN 1.0.0", "Installed", "Needs a restart    21.0 MB",
              "a zip with a very long name that a browser or a person gave it and that does not "
              "fit on one line of the list (1).zip"},
             {"kaiHEN 20261130", "", "Needs a restart    20.1 MB", "old.zip"},
@@ -110,10 +110,10 @@ int main(int argc, char** argv) {
                     "console must be restarted.\nKeep the zip after installing, or delete it?"});
         writeScreen("done.ppm", (UiView){.screen = UiScreen_Result, .good = true,
             .title = "kaiHEN reload complete", .button = "Close",
-            .text = "kaiHEN 20261206 was installed.\nPlugins: 4 started, 1 failed.\n"
+            .text = "kaiHEN 1.0.1 was installed.\nPlugins: 4 started, 1 failed.\n"
                     "Mods are off until the console restarts."});
         writeScreen("failed.ppm", (UiView){.screen = UiScreen_Result, .title = "Restart needed",
-            .button = "OK", .text = "kaiHEN 20261206 was installed.\nThe running kaiHEN cannot "
+            .button = "OK", .text = "kaiHEN 1.0.1 was installed.\nThe running kaiHEN cannot "
                                     "reload itself. Restart the console once."});
         return 0;
     }
