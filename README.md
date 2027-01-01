@@ -13,6 +13,8 @@ Copy [`kaihen-updater.nro`](https://github.com/ouncebrew/kaihen-updater/releases
 - **Apps:** tick "Also install hbmenu and the apps in its switch folder" before an installation to get those that come with kaiHEN, such as hpak and OunceShell. They replace the ones you have. When kaiHEN is up to date, "Check for update" can also install only these.
 - **Reload kaiHEN:** use it after replacing kaiHEN's files yourself.
 
+The new kaiHEN starts while the plugins still run. When it cannot, for example because they use too much memory, the updater closes them and tries once more.
+
 Needs a kaiHEN with [hot reload](https://github.com/ouncebrew/kaihen/pull/65).
 
 Plugins stay installed, also when you go back to a kaiHEN from before [plugin folders](https://github.com/ouncebrew/kaihen/pull/73): the updater then moves them back to where that version looks for them. A plugin with `flags/manual.flag` stays in its folder, and off.

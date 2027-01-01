@@ -14,6 +14,8 @@
 #define BEGIN_SECONDS 15
 /// After this long without an end, the user gets the HOME Button back.
 #define RELOAD_SECONDS 120
+/// Longest wait for one plugin to stop or start.
+#define PLUGIN_SECONDS 30
 
 /// 1 makes the exit close the whole program, not return to hbmenu.
 u32 __nx_applet_exit_mode = 0;
@@ -119,8 +121,87 @@ static float stageFraction(u32 stage) {
     return g_reload_fraction;
 }
 
-/// Follows the old HEN until it has exited. False when the reload failed.
-static bool followOldHen(const char* prefix) {
+/// The screen gives up on a reload that takes too long after this.
+static void watchReload(bool watch) {
+    mutexLock(&g_lock);
+    g_worker.reload_start = watch ? armGetSystemTick() : 0;
+    mutexUnlock(&g_lock);
+}
+
+/// The plugins that this program stopped for a reload.
+static HenPluginName g_stopped[HEN_MAX_PLUGINS];
+static unsigned g_stopped_count;
+
+/// Runs a plugin action and waits for its end.
+static Result runPluginAction(const HenPluginName* name, HenPluginAction action) {
+    const u64 deadline = armGetSystemTick() + armNsToTicks(PLUGIN_SECONDS * 1000000000ull);
+    Result rc;
+    while ((rc = henRunPluginAction(&g_hen, name, action)) == KAIHEN_RESULT_PLUGIN_BUSY &&
+           armGetSystemTick() < deadline)
+        svcSleepThread(50000000);
+    HenPluginActionStatus status = {0};
+    while (R_SUCCEEDED(rc) && R_SUCCEEDED(rc = henGetPluginActionStatus(&g_hen, &status))) {
+        if (status.phase == HenPluginActionPhase_Finished) return status.result;
+        if (armGetSystemTick() > deadline) return KAIHEN_RESULT_PLUGIN_BUSY;
+        svcSleepThread(50000000);
+    }
+    return rc;
+}
+
+/// Stops every running plugin, and remembers it. False when none was stopped.
+static bool stopPlugins(void) {
+    // The list changes while they stop.
+    HenPluginName names[HEN_MAX_PLUGINS];
+    unsigned count = 0;
+    while (count < HEN_MAX_PLUGINS &&
+           R_SUCCEEDED(henGetRunningPluginName(&g_hen, count, &names[count])))
+        count++;
+    for (unsigned i = 0; i < count && !closing(); i++) {
+        showProgress("Reloading kaiHEN", "Closing the plugins to free memory", g_reload_fraction);
+        const Result rc = runPluginAction(&names[i], HenPluginAction_Stop);
+        // One that is slow to close may still end later.
+        if (R_SUCCEEDED(rc) || rc == KAIHEN_RESULT_PLUGIN_STILL_RUNNING)
+            g_stopped[g_stopped_count++] = names[i];
+    }
+    return g_stopped_count != 0;
+}
+
+/// Ends a reload that left the old HEN running, which does not start the
+/// plugins again that this program stopped.
+static void giveUp(bool good, const char* title, const char* text) {
+    char message[768];
+    unsigned failed = 0;
+    watchReload(false);
+    for (unsigned i = 0; i < g_stopped_count; i++) {
+        showProgress("Reloading kaiHEN", "Starting the plugins again", g_reload_fraction);
+        // Unlike Start, this also works for one that was still closing.
+        if (R_FAILED(runPluginAction(&g_stopped[i], HenPluginAction_Restart))) failed++;
+    }
+    g_stopped_count = 0;
+    snprintf(message, sizeof(message), "%s", text);
+    if (failed)
+        snprintf(message, sizeof(message), "%s\nPlugins that did not start again: %u.", text,
+                 failed);
+    finish(good, false, title, message);
+}
+
+/// The new HEN starts while the old one and all plugins still run: they may
+/// leave it too little memory.
+static bool lacksMemory(const HenReloadStatus* status) {
+    return status->stage == HenReloadStage_StartProcess &&
+        (status->result == KAIHEN_RESULT_PLUGIN_EXITED ||
+         status->result == KERNELRESULT(OutOfMemory) ||
+         status->result == KERNELRESULT(OutOfResource));
+}
+
+typedef enum {
+    OldHen_Exited,
+    OldHen_Failed, ///< The screen shows why.
+    OldHen_Retry,  ///< The reload failed, and may work without the plugins.
+} OldHenResult;
+
+/// Follows the old HEN until it has exited or the reload failed.
+static OldHenResult followOldHen(const char* prefix) {
     char text[640];
     const u64 deadline = armGetSystemTick() + armNsToTicks(BEGIN_SECONDS * 1000000000ull);
     HenReloadStatus status = {0};
@@ -129,8 +210,8 @@ static bool followOldHen(const char* prefix) {
         if (status.phase == HenReloadPhase_None ||
             (status.phase == HenReloadPhase_Failed && status.result == KERNELRESULT(Cancelled))) {
             snprintf(text, sizeof(text), "%sThe old kaiHEN is still running.", prefix);
-            finish(false, false, "The reload was cancelled", text);
-            return false;
+            giveUp(false, "The reload was cancelled", text);
+            return OldHen_Failed;
         }
         // When it is too late for that, kaiHEN finishes without this program.
         if (!withdrawn && closing()) {
@@ -143,8 +224,14 @@ static bool followOldHen(const char* prefix) {
             status.result == KAIHEN_RESULT_UNKNOWN_COMMAND) {
             snprintf(text, sizeof(text), "%skaiHEN cannot be reloaded into this version. "
                      "Restart the console to use it.", prefix);
-            finish(prefix[0] != '\0', false, "Restart needed", text);
-            return false;
+            giveUp(prefix[0] != '\0', "Restart needed", text);
+            return OldHen_Failed;
+        }
+        // Only once: with plugins stopped, that was the second try.
+        if (status.phase == HenReloadPhase_Failed && lacksMemory(&status) && !g_stopped_count &&
+            !closing()) {
+            watchReload(false);
+            if (stopPlugins()) return OldHen_Retry;
         }
         const bool busy = status.phase == HenReloadPhase_Waiting &&
             armGetSystemTick() > deadline && R_SUCCEEDED(henCancelReload(&g_hen));
@@ -155,12 +242,37 @@ static bool followOldHen(const char* prefix) {
             else
                 snprintf(text, sizeof(text), "%sThe old kaiHEN is still running (step %u, 0x%x). "
                          "/kaihen/hen-reload.txt says more.", prefix, status.stage, status.result);
-            finish(false, false, "The reload failed", text);
-            return false;
+            giveUp(false, "The reload failed", text);
+            return OldHen_Failed;
         }
         showProgress("Reloading kaiHEN", stageText(status.stage), stageFraction(status.stage));
         svcSleepThread(50000000);
     }
+    return OldHen_Exited;
+}
+
+/// Asks the old HEN for a reload. False when that failed.
+static bool requestReload(const char* prefix, Service* next) {
+    char text[640];
+    if (closing()) {
+        snprintf(text, sizeof(text), "%skaiHEN was not reloaded.", prefix);
+        giveUp(false, "The reload was cancelled", text);
+        return false;
+    }
+    const Result rc = henReloadFromApplication(&g_hen, next);
+    if (rc == KAIHEN_RESULT_UNKNOWN_COMMAND) {
+        snprintf(text, sizeof(text), "%sThe running kaiHEN cannot reload itself. "
+                 "Restart the console once.", prefix);
+        giveUp(false, "Restart needed", text);
+        return false;
+    }
+    if (R_FAILED(rc)) {
+        snprintf(text, sizeof(text), "%skaiHEN cannot reload now (0x%x). Try again; if it stays so, "
+                 "restart the console.", prefix, rc);
+        giveUp(false, "The reload failed", text);
+        return false;
+    }
+    watchReload(true);
     return true;
 }
 
@@ -173,37 +285,20 @@ static void reload(const char* prefix) {
         return;
     }
     lockHome();
-    if (closing()) {
-        snprintf(text, sizeof(text), "%skaiHEN was not reloaded.", prefix);
-        finish(false, false, "The reload was cancelled", text);
-        return;
-    }
     g_reload_fraction = 0;
+    g_stopped_count = 0;
     showProgress("Reloading kaiHEN", "Preparing", 0);
     Service next = {0};
-    Result rc = henReloadFromApplication(&g_hen, &next);
-    if (rc == KAIHEN_RESULT_UNKNOWN_COMMAND) {
-        snprintf(text, sizeof(text), "%sThe running kaiHEN cannot reload itself. "
-                 "Restart the console once.", prefix);
-        finish(false, false, "Restart needed", text);
-        return;
-    }
-    if (R_FAILED(rc)) {
-        snprintf(text, sizeof(text), "%skaiHEN cannot reload now (0x%x). Try again; if it stays so, "
-                 "restart the console.", prefix, rc);
-        finish(false, false, "The reload failed", text);
-        return;
-    }
-    mutexLock(&g_lock);
-    g_worker.reload_start = armGetSystemTick();
-    mutexUnlock(&g_lock);
-    if (!followOldHen(prefix)) {
-        svcCloseHandle(next.session);
-        return;
+    for (OldHenResult result = OldHen_Retry; result != OldHen_Exited;) {
+        if (!requestReload(prefix, &next)) return;
+        result = followOldHen(prefix);
+        if (result != OldHen_Exited) svcCloseHandle(next.session);
+        if (result == OldHen_Failed) return;
     }
 
     // Only the new HEN answers from here on. This program's session with RO
     // ends too: the new HEN replaces RO.
+    Result rc;
     HenReloadStatus status = {0};
     while (R_SUCCEEDED(rc = henGetReloadStatus(&next, &status)) &&
            status.phase != HenReloadPhase_Finished && status.phase != HenReloadPhase_Failed) {
